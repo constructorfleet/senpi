@@ -308,35 +308,58 @@ export class LifecycleSessionBinding {
 		// dispose() may land while the facts are read; a disposed binding restores nothing.
 		if (this.disposed) return;
 		const { entries } = await this.session.sessionManager.reduceHistory(lifecycleHistory);
+		const deliveries = await this.session.sessionManager.reduceHistory(lifecycleDeliveryEntries);
+		const interruptedRuns = new Set<string>();
+		const interruptedTickets = new Set<string>();
+		for (const entry of entries) {
+			if (entry.type !== "custom" || entry.customType !== "interrupted-run" || !isRecord(entry.data)) continue;
+			if (typeof entry.data.runId === "string") interruptedRuns.add(entry.data.runId);
+			if (typeof entry.data.ticketId === "string") interruptedTickets.add(entry.data.ticketId);
+		}
 		// A run this process started (a restored monitor's wake that ran while the extensions bound, senpi#7033) is live:
 		// only work of a run from before the restart can have been interrupted by it.
 		const liveRun = this.controller.runStartedHere;
+		const runs = new Map<string, { runId?: string; ticketId: string; ticketIds: Set<string> }>();
+		const transcriptEntryIds = new Set<string>();
 		for (const record of this.controller.obligations.active) {
 			if (!record.ticketId) continue;
 			if (liveRun !== undefined && record.runId === liveRun) continue;
 			const ticketId = record.ticketId;
-			const entryId = (await this.session.sessionManager.reduceHistory(lifecycleDeliveryEntries)).get(ticketId);
+			const entryId = deliveries.get(ticketId);
 			const transcript = entryId ? await this.session.sessionManager.getEntry(entryId) : undefined;
 			if (this.disposed) return;
 			if (record.state !== "consumed" && !transcript) continue;
-			if (transcript && record.state !== "consumed")
+			let runId = record.runId;
+			if (transcript && record.state !== "consumed") {
+				runId ??= this.controller.ledger.runId ?? crypto.randomUUID();
 				this.controller.obligations.consumed(ticketId, {
-					runId: record.runId ?? this.controller.ledger.runId ?? crypto.randomUUID(),
+					runId,
 					transcriptEntryId: transcript.id,
 				});
+			}
+			const key = runId ?? `ticket:${ticketId}`;
+			const run = runs.get(key) ?? { runId, ticketId, ticketIds: new Set<string>() };
+			run.ticketIds.add(ticketId);
+			runs.set(key, run);
+			const transcriptEntryId = transcript?.id ?? record.transcriptEntryId;
+			if (transcriptEntryId) transcriptEntryIds.add(transcriptEntryId);
 			this.controller.ledger.interrupted = true;
-			if (
-				!entries.some(
-					(entry) =>
-						entry.type === "custom" &&
-						entry.customType === "interrupted-run" &&
-						isRecord(entry.data) &&
-						entry.data.ticketId === ticketId,
-				)
-			)
-				this.hostAppendInterruption(ticketId, record.runId);
-			await this.recordInterruptedTools(transcript?.id ?? record.transcriptEntryId);
-			if (this.disposed) return;
+		}
+		await this.recordInterruptedTools(transcriptEntryIds);
+		if (this.disposed) return;
+		for (const { runId, ticketId, ticketIds } of runs.values()) {
+			const alreadyRecorded =
+				(runId !== undefined && interruptedRuns.has(runId)) ||
+				[...ticketIds].some((ticket) => interruptedTickets.has(ticket));
+			if (!alreadyRecorded) {
+				this.hostAppendInterruption(ticketId, runId);
+				for (const ticket of ticketIds) interruptedTickets.add(ticket);
+				if (runId !== undefined) interruptedRuns.add(runId);
+			}
+			if (runId !== undefined) {
+				// Tool repair and the interruption record precede settlement, so the durable close is safe to replay.
+				this.controller.obligations.settleRun(runId);
+			}
 		}
 		this.restored = true;
 		// Recovery may discover interruption after bindExtensions' initial hold check. Install the hold before
@@ -405,13 +428,13 @@ export class LifecycleSessionBinding {
 		);
 	}
 
-	private async recordInterruptedTools(transcriptEntryId: string | undefined): Promise<void> {
-		if (!transcriptEntryId) return;
+	private async recordInterruptedTools(transcriptEntryIds: ReadonlySet<string>): Promise<void> {
+		if (transcriptEntryIds.size === 0) return;
 		let started = false;
 		const pending = new Map<string, { readonly id: string; readonly name: string }>();
 		// One entry at a time from the consuming transcript entry on: the tool calls it left without a result.
 		for await (const entry of this.session.sessionManager.entries()) {
-			started ||= entry.id === transcriptEntryId;
+			started ||= transcriptEntryIds.has(entry.id);
 			if (!started) continue;
 			if (entry.type !== "message") continue;
 			if (entry.message.role === "assistant") {
